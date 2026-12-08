@@ -1,0 +1,1457 @@
+# FitSlot - Design-ul sistemului
+
+Tot sistemul este descris în [SYSTEM-DESIGN.md](SYSTEM-DESIGN.md).
+
+## 1. Funcționalitatea
+
+Un membru rezervă un loc la un curs. Dacă cursul e plin, membrul poate intra pe lista de
+așteptare. Membrul poate și anula. Când se anulează un loc confirmat, primul om de pe lista
+de așteptare îl primește automat. După fiecare dintre aceste acțiuni se trimite un mesaj.
+
+Componentele implicate în această funcționalitate:
+
+```mermaid
+flowchart LR
+    app([Aplicația membrului]) --> api[Aplicația API]
+    api -- "tranzacția de rezervare" --> db[(PostgreSQL primar)]
+    api -- "locuri libere" --> redis[(Redis)]
+    worker[Worker] -- "citește outbox" --> db
+    worker -- "trimite mesaje" --> notify[[Notification Provider]]
+    notify -- "e-mail / push" --> app
+```
+
+**De ce are nevoie de un design de nivel mediu**
+
+| Motiv | Explicație |
+|---|---|
+| regulă de corectitudine | niciodată mai mulți confirmați decât locuri, chiar și când sute de oameni apasă „Rezervă” la 07:00 |
+| mai multe componente | API, PostgreSQL, Redis, Worker și Notification Provider extern |
+| căderi | trebuie să rămână corectă la reîncercări, răspunsuri pierdute, căderi și schimbarea bazei de date |
+| pași legați | anularea și mutarea de pe lista de așteptare trebuie făcute împreună, altfel locul ajunge la omul greșit sau se pierde |
+
+**Ce intră și ce nu intră în această funcționalitate**
+
+| În scop | În afara scopului |
+|---|---|
+| `POST /v1/bookings` - rezervare sau intrare pe lista de așteptare | crearea orarului |
+| `DELETE /v1/bookings/{id}` - anulare și mutarea următorului de pe listă | anularea cursului de către club |
+| `GET /v1/me/bookings` - rezervările mele | sincronizarea abonamentelor (doar citim `membership_snapshot`) |
+| mesajele din outbox și trimiterea lor | mementourile și prezența |
+| actualizarea locurilor libere în cache | |
+
+## 2. Cerințe
+
+Stările prin care trece o rezervare:
+
+```mermaid
+flowchart LR
+    start([cerere nouă]) -- "există loc" --> c[CONFIRMED]
+    start -- "plin, vrea listă" --> w[WAITLISTED]
+    w -- "cineva anulează" --> c
+    c -- "membrul anulează" --> x[CANCELLED]
+    w -- "membrul anulează" --> x
+```
+
+| # | Tip | Cerință |
+|---|---|---|
+| FR1 | MUST | confirmă rezervarea dacă cursul e activ, rezervarea e deschisă, există loc liber și abonamentul e activ pentru club |
+| FR2 | MUST | pune membrul pe lista de așteptare dacă cursul e plin și `joinWaitlistIfFull = true`, altfel răspunde `SESSION_FULL` |
+| FR3 | MUST NOT | `confirmed_count > capacity` |
+| FR4 | MUST NOT | două rezervări active ale aceluiași membru la același curs |
+| FR5 | MUST | aceeași cerere cu același Idempotency-Key întoarce primul rezultat, fără rezervare nouă |
+| FR6 | MUST | doar proprietarul poate vedea sau anula o rezervare |
+| FR7 | MUST | la anularea unei rezervări confirmate, primul de pe lista de așteptare primește locul în același pas |
+| FR8 | MUST / MUST NOT | fiecare mesaj e trimis cel puțin o dată; rezervarea nu e stricată dacă trimiterea nu merge |
+| Q1 | calitate | p95 pentru rezervare 500 ms la 300 cereri/s pe 5 cursuri populare |
+| Q2 | calitate | locurile libere din orar au maxim 5 s vechime |
+
+## 3. Datele
+
+Toate tabelele sunt în baza PostgreSQL primară. Arăt doar câmpurile folosite de această funcționalitate.
+
+```mermaid
+flowchart LR
+    member[member]
+    session[class_session]
+    booking[booking]
+    snapshot[membership_snapshot]
+    idem[idempotency_record]
+    outbox[outbox_message]
+
+    session -- "1 la N" --> booking
+    member -- "1 la N" --> booking
+    member -- "1 la 1" --> snapshot
+    member -- "1 la N" --> idem
+    booking -- "1 la N" --> outbox
+```
+
+**class_session** - un curs din orar
+
+| Câmp | Tip | Descriere |
+|---|---|---|
+| id | uuid, PK | id-ul cursului |
+| club_id | uuid | clubul |
+| starts_at | timestamp | ora de început |
+| booking_opens_at | timestamp | de când se poate rezerva |
+| cancel_deadline | timestamp | până când se poate anula |
+| capacity | int | numărul de locuri |
+| confirmed_count | int | câte locuri sunt ocupate |
+| next_waitlist_pos | int | următoarea poziție pe lista de așteptare |
+| status | text | `SCHEDULED` sau `CANCELLED` |
+
+**booking** - o rezervare
+
+| Câmp | Tip | Descriere |
+|---|---|---|
+| id | uuid, PK | id-ul rezervării |
+| session_id | uuid, FK | cursul |
+| member_id | uuid, FK | membrul care a rezervat |
+| status | text | `CONFIRMED`, `WAITLISTED` sau `CANCELLED` |
+| waitlist_position | int | poziția pe lista de așteptare (gol dacă e confirmat) |
+| created_at | timestamp | când a fost făcută |
+| cancelled_at | timestamp | când a fost anulată |
+
+**membership_snapshot** - copia abonamentului din sistemul de facturare
+
+| Câmp | Tip | Descriere |
+|---|---|---|
+| member_id | uuid, PK | membrul |
+| status | text | `ACTIVE`, `EXPIRED` sau `FROZEN` |
+| club_ids | listă de uuid | cluburile la care are acces |
+| synced_at | timestamp | când a fost copiat ultima dată |
+
+**idempotency_record** - cererile deja procesate
+
+| Câmp | Tip | Descriere |
+|---|---|---|
+| member_id | uuid, PK | membrul |
+| idem_key | uuid, PK | cheia trimisă în header-ul `Idempotency-Key` |
+| request_hash | text | hash-ul corpului cererii |
+| response_status | int | statusul HTTP salvat |
+| response_body | jsonb | răspunsul salvat |
+| expires_at | timestamp | când se șterge (după 24 h) |
+
+**outbox_message** - mesajele care trebuie trimise
+
+| Câmp | Tip | Descriere |
+|---|---|---|
+| id | bigint, PK | id-ul mesajului |
+| type | text | `BOOKING_CONFIRMED`, `WAITLISTED` sau `PROMOTED` |
+| payload | jsonb | datele mesajului |
+| status | text | `PENDING`, `SENT` sau `FAILED` |
+| attempts | int | de câte ori am încercat |
+| next_attempt_at | timestamp | când încercăm din nou |
+
+
+**Regulile și cum le respectăm:**
+
+1. **Capacitatea.** `confirmed_count` se mărește doar cu
+   `UPDATE ... WHERE confirmed_count < capacity`. Acest update blochează rândul cursului,
+   deci două cereri nu pot lua ultimul loc în același timp. Ca siguranță în plus există și
+   constrângerea `CHECK (confirmed_count <= capacity)`.
+2. **Contorul = rândurile reale.** `confirmed_count` se schimbă doar în aceeași tranzacție cu
+   rândul rezervării. Un job de noapte verifică dacă contorul e egal cu numărul de rânduri confirmate.
+3. **O singură rezervare activă.** Index unic parțial
+   `UNIQUE (session_id, member_id) WHERE status IN ('CONFIRMED','WAITLISTED')`.
+4. **Proprietarul.** Fiecare interogare are `member_id = <id din token>`. Nu luăm niciodată
+   id-ul membrului din corpul cererii. Dacă cineva cere rezervarea altui membru, răspundem 404
+   (nu 403), ca să nu afle nici măcar că id-ul există.
+5. **Reîncercări sigure.** `idempotency_record` are cheia primară `(member_id, idem_key)` și se
+   salvează în aceeași tranzacție cu rezervarea. Aceeași cheie cu alt corp dă 422.
+   Înregistrările se șterg după 24 h.
+6. **Ordinea listei de așteptare.** Poziția se ia din `next_waitlist_pos` cât timp rândul cursului e blocat.
+7. **Fără mesaje pierdute.** `outbox_message` se salvează în aceeași tranzacție cu rezervarea.
+
+**Ordinea blocărilor:** fiecare tranzacție blochează întâi rândul cursului și abia apoi
+rândurile rezervărilor. Așa rezervarea și anularea la același curs nu pot ajunge la deadlock.
+
+## 4. API
+
+**Endpoint-urile funcționalității**
+
+| Metodă | Cale | Ce face | Cine are voie |
+|---|---|---|---|
+| POST | `/v1/bookings` | rezervă un loc sau pune membrul pe lista de așteptare | membrul autentificat |
+| DELETE | `/v1/bookings/{id}` | anulează rezervarea și mută următorul om de pe lista de așteptare | doar proprietarul rezervării |
+| GET | `/v1/me/bookings` | arată rezervările mele | membrul autentificat |
+
+**Exemplu de cerere**
+
+```
+POST /v1/bookings
+Authorization: Bearer <token>
+Idempotency-Key: <uuid>
+{ "sessionId": "...", "joinWaitlistIfFull": true }
+```
+
+**Cum decide API-ul ce răspuns dă la `POST /v1/bookings`**
+
+```mermaid
+flowchart TD
+    start([POST /v1/bookings]) --> key{Cheia a mai<br/>fost folosită?}
+    key -- "da, același corp" --> old[Răspunsul salvat<br/>prima dată]
+    key -- "da, alt corp" --> e422a[422 IDEMPOTENCY_KEY_REUSED]
+    key -- "nu" --> mem{Abonament activ<br/>pentru club?}
+    mem -- "nu" --> e403a[403 MEMBERSHIP_INACTIVE]
+    mem -- "copie mai veche de 24 h" --> e403b[403 MEMBERSHIP_UNVERIFIED]
+    mem -- "da" --> open{Cursul e activ și<br/>rezervarea deschisă?}
+    open -- "nu" --> e422b[422 BOOKING_CLOSED]
+    open -- "da" --> dup{Are deja o<br/>rezervare activă?}
+    dup -- "da" --> e409a[409 ALREADY_BOOKED]
+    dup -- "nu" --> free{Există loc liber?}
+    free -- "da" --> ok1[201 CONFIRMED]
+    free -- "nu" --> wl{joinWaitlistIfFull?}
+    wl -- "da" --> ok2[201 WAITLISTED]
+    wl -- "nu" --> e409b[409 SESSION_FULL]
+```
+
+Dacă baza de date nu răspunde în oricare dintre pași, API-ul întoarce `503 TRY_AGAIN`
+cu `Retry-After: 5`.
+
+**Răspunsurile pentru `POST /v1/bookings`**
+
+| Caz | Status | Corp |
+|---|---|---|
+| confirmat | 201 | `{ bookingId, status: "CONFIRMED" }` |
+| pe lista de așteptare | 201 | `{ bookingId, status: "WAITLISTED", waitlistPosition }` |
+| plin, fără listă de așteptare | 409 | `SESSION_FULL` |
+| deja rezervat | 409 | `ALREADY_BOOKED` |
+| abonament inactiv | 403 | `MEMBERSHIP_INACTIVE` |
+| copia abonamentului e prea veche | 403 | `MEMBERSHIP_UNVERIFIED` |
+| rezervarea nu e deschisă / cursul e anulat | 422 | `BOOKING_CLOSED` |
+| aceeași cheie, alt corp | 422 | `IDEMPOTENCY_KEY_REUSED` |
+| baza de date nu e disponibilă | 503 | `TRY_AGAIN`, `Retry-After: 5` |
+
+**Răspunsurile pentru `DELETE /v1/bookings/{id}`**
+
+| Caz | Status | Corp |
+|---|---|---|
+| anulată acum | 200 | `{ status: "CANCELLED" }` |
+| era deja anulată | 200 | `{ status: "CANCELLED" }` (același răspuns) |
+| după termenul de anulare | 422 | `CANCEL_DEADLINE_PASSED` |
+| rezervarea altui membru sau id inexistent | 404 | `NOT_FOUND` |
+
+Aplicația face o cheie Idempotency-Key nouă la fiecare apăsare pe „Rezervă” și folosește
+aceeași cheie la toate reîncercările automate ale acelei apăsări.
+
+## 5. Fluxul normal
+
+### Rezervarea
+
+```mermaid
+sequenceDiagram
+    actor M as Aplicația membrului
+    participant API
+    participant R as Redis
+    participant DB as PostgreSQL primar
+    participant W as Worker
+    participant N as Notification Provider
+
+    M->>API: POST /v1/bookings cu cheia K
+    API->>API: verifică token-ul, ia memberId
+    API->>DB: citește membership_snapshot
+    API->>DB: BEGIN
+    API->>DB: INSERT idempotency_record memberId, K ON CONFLICT DO NOTHING
+    alt cheia a mai fost folosită
+        API->>DB: citește răspunsul salvat, ROLLBACK
+        API-->>M: același răspuns ca prima dată
+    else cheie nouă
+        API->>DB: UPDATE class_session SET confirmed_count + 1<br/>WHERE există loc și cursul e deschis
+        alt rândul a fost actualizat
+            API->>DB: INSERT booking CONFIRMED
+        else plin și vrea listă de așteptare
+            API->>DB: ia next_waitlist_pos
+            API->>DB: INSERT booking WAITLISTED
+        end
+        API->>DB: INSERT outbox_message
+        API->>DB: salvează răspunsul în idempotency_record
+        API->>DB: COMMIT - punctul de succes
+        API->>R: actualizează locurile libere, dacă nu merge ignoră
+        API-->>M: 201
+    end
+    W->>DB: ia mesajele PENDING FOR UPDATE SKIP LOCKED
+    W->>N: trimite cu id-ul mesajului
+    W->>DB: marchează SENT
+```
+
+**Pașii tranzacției de rezervare**
+
+| Pas | Ce face | De ce |
+|---|---|---|
+| 1 | verifică token-ul și citește `membership_snapshot` | doar membrii cu abonament activ pot rezerva |
+| 2 | `INSERT idempotency_record ... ON CONFLICT DO NOTHING` | o cerere repetată nu face a doua rezervare |
+| 3 | `UPDATE class_session ... WHERE confirmed_count < capacity` | ia un loc și blochează rândul cursului |
+| 4 | `INSERT booking` (`CONFIRMED` sau `WAITLISTED`) | salvează rezervarea |
+| 5 | `INSERT outbox_message` | mesajul nu se pierde |
+| 6 | salvează răspunsul în `idempotency_record` | pentru reîncercări |
+| 7 | `COMMIT` | punctul de succes |
+| 8 | actualizează Redis | locurile libere din orar, dacă nu merge se ignoră |
+## 4. API
+
+**Endpoint-urile funcționalității**
+
+| Metodă | Cale | Ce face | Cine are voie |
+|---|---|---|---|
+| POST | `/v1/bookings` | rezervă un loc sau pune membrul pe lista de așteptare | membrul autentificat |
+| DELETE | `/v1/bookings/{id}` | anulează rezervarea și mută următorul om de pe lista de așteptare | doar proprietarul rezervării |
+| GET | `/v1/me/bookings` | arată rezervările mele | membrul autentificat |
+
+**Exemplu de cerere**
+
+```
+POST /v1/bookings
+Authorization: Bearer <token>
+Idempotency-Key: <uuid>
+{ "sessionId": "...", "joinWaitlistIfFull": true }
+```
+
+**Cum decide API-ul ce răspuns dă la `POST /v1/bookings`**
+
+```mermaid
+flowchart TD
+    start([POST /v1/bookings]) --> key{Cheia a mai<br/>fost folosită?}
+    key -- "da, același corp" --> old[Răspunsul salvat<br/>prima dată]
+    key -- "da, alt corp" --> e422a[422 IDEMPOTENCY_KEY_REUSED]
+    key -- "nu" --> mem{Abonament activ<br/>pentru club?}
+    mem -- "nu" --> e403a[403 MEMBERSHIP_INACTIVE]
+    mem -- "copie mai veche de 24 h" --> e403b[403 MEMBERSHIP_UNVERIFIED]
+    mem -- "da" --> open{Cursul e activ și<br/>rezervarea deschisă?}
+    open -- "nu" --> e422b[422 BOOKING_CLOSED]
+    open -- "da" --> dup{Are deja o<br/>rezervare activă?}
+    dup -- "da" --> e409a[409 ALREADY_BOOKED]
+    dup -- "nu" --> free{Există loc liber?}
+    free -- "da" --> ok1[201 CONFIRMED]
+    free -- "nu" --> wl{joinWaitlistIfFull?}
+    wl -- "da" --> ok2[201 WAITLISTED]
+    wl -- "nu" --> e409b[409 SESSION_FULL]
+```
+
+Dacă baza de date nu răspunde în oricare dintre pași, API-ul întoarce `503 TRY_AGAIN`
+cu `Retry-After: 5`.
+
+**Răspunsurile pentru `POST /v1/bookings`**
+
+| Caz | Status | Corp |
+|---|---|---|
+| confirmat | 201 | `{ bookingId, status: "CONFIRMED" }` |
+| pe lista de așteptare | 201 | `{ bookingId, status: "WAITLISTED", waitlistPosition }` |
+| plin, fără listă de așteptare | 409 | `SESSION_FULL` |
+| deja rezervat | 409 | `ALREADY_BOOKED` |
+| abonament inactiv | 403 | `MEMBERSHIP_INACTIVE` |
+| copia abonamentului e prea veche | 403 | `MEMBERSHIP_UNVERIFIED` |
+| rezervarea nu e deschisă / cursul e anulat | 422 | `BOOKING_CLOSED` |
+| aceeași cheie, alt corp | 422 | `IDEMPOTENCY_KEY_REUSED` |
+| baza de date nu e disponibilă | 503 | `TRY_AGAIN`, `Retry-After: 5` |
+
+**Răspunsurile pentru `DELETE /v1/bookings/{id}`**
+
+| Caz | Status | Corp |
+|---|---|---|
+| anulată acum | 200 | `{ status: "CANCELLED" }` |
+| era deja anulată | 200 | `{ status: "CANCELLED" }` (același răspuns) |
+| după termenul de anulare | 422 | `CANCEL_DEADLINE_PASSED` |
+| rezervarea altui membru sau id inexistent | 404 | `NOT_FOUND` |
+
+Aplicația face o cheie Idempotency-Key nouă la fiecare apăsare pe „Rezervă” și folosește
+aceeași cheie la toate reîncercările automate ale acelei apăsări.
+Câteva detalii:
+- Dacă update-ul schimbă 0 rânduri, API-ul citește cursul ca să afle de ce: anulat sau încă
+  nedeschis dă `BOOKING_CLOSED`, plin duce pe lista de așteptare sau dă `SESSION_FULL`.
+- Dacă indexul unic dă eroare (membrul are deja o rezervare), toată tranzacția se anulează,
+  împreună cu contorul, și întoarcem `ALREADY_BOOKED`.
+- Rândul cursului e blocat doar de la update până la commit. Punem instrucțiunile într-o
+  singură funcție din baza de date, deci asta durează cam 3-5 ms. Asta înseamnă cam 200-300
+  de rezervări pe secundă pentru un curs, iar noi așteptăm cam 60 pe secundă la un curs popular.
+
+### Anulare și mutare de pe lista de așteptare
+
+```mermaid
+sequenceDiagram
+    actor M as Aplicația membrului
+    participant API
+    participant DB as PostgreSQL primar
+
+    M->>API: DELETE /v1/bookings/B
+    API->>DB: caută rezervarea B unde member_id = cel care cere
+    Note over API: nu există = 404
+    API->>DB: BEGIN
+    API->>DB: blochează rândul cursului FOR UPDATE
+    API->>DB: blochează rezervarea B, verifică statusul și termenul
+    API->>DB: B devine CANCELLED
+    alt B era CONFIRMED
+        API->>DB: ia primul WAITLISTED după poziție FOR UPDATE
+        alt cineva așteaptă
+            API->>DB: acea rezervare devine CONFIRMED, contorul rămâne la fel
+            API->>DB: INSERT outbox_message pentru mutarea de pe listă
+        else nu așteaptă nimeni
+            API->>DB: confirmed_count - 1
+        end
+    end
+    API->>DB: COMMIT
+    API-->>M: 200 CANCELLED
+```
+
+**Ce se întâmplă cu locul la anulare**
+
+| Rezervarea anulată era | Cineva pe lista de așteptare? | Rezultat |
+|---|---|---|
+| CONFIRMED | da | primul de pe listă devine CONFIRMED, `confirmed_count` rămâne la fel, se trimite mesaj |
+| CONFIRMED | nu | `confirmed_count` scade cu 1, locul e liber pentru oricine |
+| WAITLISTED | nu contează | doar rezervarea devine CANCELLED, contorul nu se schimbă |
+| CANCELLED | nu contează | nimic, întoarcem același 200 |
+
+Locul trece de la un om la următorul în aceeași tranzacție, deci nimeni altcineva nu-l
+poate lua între timp.
+
+## 6. Căderi și recuperare
+
+Cel mai important caz este răspunsul pierdut. Așa se recuperează:
+
+```mermaid
+flowchart TD
+    a[Membrul apasă Rezervă<br/>cheia K] --> b[API face COMMIT]
+    b --> c{Răspunsul ajunge<br/>la telefon?}
+    c -- "da" --> d[Membrul vede CONFIRMED]
+    c -- "nu, rețeaua a căzut" --> e[Aplicația reîncearcă<br/>cu aceeași cheie K]
+    e --> f[API găsește cheia K<br/>în idempotency_record]
+    f --> g[Întoarce răspunsul salvat]
+    g --> d
+```
+
+**Toate căderile analizate**
+
+| # | Ce se întâmplă | Cum se recuperează | Ce vede membrul |
+|---|---|---|---|
+| F1 | rezervarea a fost salvată, dar răspunsul s-a pierdut | aplicația reîncearcă cu aceeași cheie, API-ul găsește cheia și întoarce răspunsul salvat; nu se face a doua rezervare | „Rezervat”, poate după 1-2 s de încărcare |
+| F2 | doi oameni vor ultimul loc în același timp | al doilea așteaptă blocarea primului, apoi vede că nu mai e loc și actualizează 0 rânduri | primul: confirmat; al doilea: lista de așteptare sau `SESSION_FULL` |
+| F3 | dublu click, aceeași cheie de două ori în paralel | al doilea insert al cheii așteaptă prima tranzacție, apoi întoarce răspunsul salvat | o singură rezervare, același răspuns de două ori |
+| F4 | o instanță API cade în mijlocul tranzacției | PostgreSQL anulează tot când se închide conexiunea; reîncercarea merge pe altă instanță | o mică întârziere, apoi rezultat normal |
+| F5 | baza primară cade în timpul commit-ului | API-ul întoarce 503; copia de rezervă e sincronă, deci tranzacția e acolo complet sau deloc; reîncercarea cu aceeași cheie lămurește situația | „încearcă din nou” 1-2 minute, apoi rezultat corect |
+| F6 | Notification Provider-ul e căzut | mesajele rămân `PENDING` și sunt retrimise 24 h (30 s, apoi tot mai rar, max 1 h); id-ul din outbox e cheie de deduplicare | e-mailul vine mai târziu, rezervarea e în aplicație |
+| F7 | un worker cade în timp ce trimite | blocările se eliberează, alt worker ia mesajul (`SKIP LOCKED`) | nimic |
+| F8 | cache-ul arată un loc liber deja ocupat | rezervarea se decide în baza primară; Redis e actualizat după commit și expiră în 5 s | „Cursul tocmai s-a umplut, vrei pe lista de așteptare?” |
+| F9 | Redis e căzut | rezervarea nu are nevoie de Redis; orarul ia locurile libere din replică | nimic |
+| F10 | managerul anulează cursul în timp ce oamenii rezervă | aceeași blocare de rând; după `CANCELLED` update-ul schimbă 0 rânduri | `BOOKING_CLOSED`, apoi mesaj de anulare |
+| F11 | facturarea e căzută de peste 24 h | rezervarea întoarce `MEMBERSHIP_UNVERIFIED`; alertă după 2 h fără sincronizare | „Nu putem verifica abonamentul acum” |
+
+**Cum observăm problemele**
+
+| Ce măsurăm | Când primim alertă |
+|---|---|
+| timpul rezervării (p95) | peste 500 ms timp de 5 minute |
+| timpul de așteptare la blocarea rândului cursului | peste 200 ms |
+| vârsta celui mai vechi mesaj `PENDING` | peste 10 minute |
+| interogarea de noapte de mai jos | dacă întoarce cel puțin un rând |
+
+```sql
+SELECT s.id
+FROM class_session s
+LEFT JOIN booking b ON b.session_id = s.id AND b.status = 'CONFIRMED'
+GROUP BY s.id, s.capacity, s.confirmed_count
+HAVING count(b.id) <> s.confirmed_count OR count(b.id) > s.capacity;
+```
+
+## 7. Două soluții și decizia
+
+**Varianta A - update condiționat în PostgreSQL** (ce e descris mai sus). Verificarea
+capacității, contorul, rezervarea, cheia de idempotență și mesajul din outbox sunt toate
+într-o singură tranzacție pe baza primară. Blocarea rândului cursului controlează concurența.
+
+```mermaid
+flowchart LR
+    a1[Cerere de rezervare] --> a2[API]
+    a2 --> a3[(PostgreSQL<br/>o tranzacție:<br/>loc + rezervare + cheie + mesaj)]
+    a3 --> a4[Răspuns]
+```
+
+**Varianta B - rezervarea locului întâi în Redis.** Fiecare curs are o cheie `seats:<id>` cu
+numărul de locuri libere. Un script Lua verifică dacă e mai mare decât 0, îl scade și salvează
+`held:<curs>:<membru>` pentru 60 s. După asta API-ul salvează rezervarea în PostgreSQL. Dacă
+salvarea nu merge, alt script dă locul înapoi. Un job corectează numerele din Redis după
+PostgreSQL în fiecare minut.
+
+```mermaid
+flowchart LR
+    b1[Cerere de rezervare] --> b2[API]
+    b2 -- "1. ia locul cu Lua" --> b3[(Redis<br/>seats:id)]
+    b2 -- "2. salvează rezervarea" --> b4[(PostgreSQL)]
+    b2 -. "3. dacă 2 nu merge,<br/>dă locul înapoi" .-> b3
+    b5[Job de corectare<br/>la fiecare minut] --> b4
+    b5 --> b3
+```
+
+| | Varianta A | Varianta B |
+|---|---|---|
+| Fără suprarezervare | garantat de tranzacție și de CHECK | doar dacă Redis și PostgreSQL sunt de acord; replicarea Redis e asincronă, deci după o cădere a Redis numărul poate fi vechi și putem suprarezerva |
+| Sursa adevărului | una | două, trebuie sincronizate |
+| Cădere la mijloc | nu poate rămâne o rezervare pe jumătate | loc luat în Redis dar nesalvat, pierdut până la expirare sau până la jobul de corectare |
+| Anulare + listă de așteptare | o tranzacție | mai mulți pași cu compensare |
+| Viteză | blocare de 3-5 ms pe rezervare, ajunge pentru ~60 cereri/s pe un curs | mai rapid, Redis poate face mii pe secundă |
+| Încărcarea bazei la 07:00 | toate cererile merg la baza primară, și pentru cursurile pline | cursurile pline sunt respinse în Redis |
+| Complexitate | SQL și o funcție | scripturi Lua, compensare, job de corectare, mai multe teste |
+
+**Decizia: Varianta A.**
+
+Motivul principal: „niciodată suprarezervare” este promisiunea produsului, iar varianta A o
+garantează cu o tranzacție și o constrângere, fără să ținem două baze sincronizate. Încărcarea
+pe care o așteptăm (cam 60 de cereri pe secundă la un curs) e mult sub ce poate duce o
+singură blocare de rând.
+
+**Consecința negativă:** fiecare cerere de rezervare, chiar și pentru un curs deja plin, merge
+la baza primară și așteaptă blocarea rândului. Deci baza primară e limita. Dacă într-o zi un
+curs primește peste ~200 de cereri pe secundă, rezervarea va deveni mai lentă. Mai târziu am
+putea folosi numărul din Redis doar ca să respingem din start cererile pentru cursuri pline,
+când membrul nu vrea pe lista de așteptare, iar fiecare confirmare să se facă tot în PostgreSQL.
+
+## 8. Cum testăm
+
+```mermaid
+flowchart LR
+    t1[Teste de corectitudine] --> t2[Teste de concurență]
+    t2 --> t3[Teste cu căderi provocate]
+    t3 --> t4[Test de încărcare]
+    t4 --> t5[Pilot într-un club]
+```
+
+| Test | Ce facem | Rezultat așteptat |
+|---|---|---|
+| Concurență | 500 de rezervări în paralel la un curs cu 20 de locuri, toate cu listă de așteptare | exact 20 `CONFIRMED`, 480 `WAITLISTED` cu pozițiile 1-480, interogarea de noapte nu întoarce nimic |
+| Dublu click | aceeași cheie trimisă de 10 ori în paralel | o rezervare, 10 răspunsuri identice |
+| Cheie refolosită | aceeași cheie cu alt curs | 422 `IDEMPOTENCY_KEY_REUSED` |
+| Cădere API | oprim procesul API în timpul tranzacției | nicio rezervare, contorul e la fel, reîncercarea merge |
+| Anulare în timpul rezervărilor | anulăm o rezervare confirmată în timp ce vin 50 de rezervări noi | primul de pe lista de așteptare primește locul, nimeni nou nu-l primește |
+| Acces | membrul A anulează rezervarea membrului B | 404, nu se schimbă nimic |
+| Notificări căzute | Notification Provider întoarce 503 timp de 10 minute | rezervările merg, fiecare mesaj e trimis o dată după revenire |
+| Încărcare | 300 cereri/s pe 5 cursuri timp de 60 s | p95 sub 500 ms |
+
+## 9. Lansarea
+
+```mermaid
+flowchart LR
+    p1[1. Schimbări în<br/>baza de date] --> p2[2. Pilot într-un club<br/>2 săptămâni]
+    p2 --> p3[3. Test de încărcare<br/>în staging]
+    p3 --> p4[4. Toate cele<br/>12 cluburi]
+```
+
+| Pas | Ce facem | Cum știm că putem merge mai departe |
+|---|---|---|
+| 1 | adăugăm tabelele, indexul unic și constrângerea CHECK | migrarea merge fără erori, aplicația veche funcționează |
+| 2 | pornim funcționalitatea doar pentru un club, 2 săptămâni | rezervările din aplicație se potrivesc cu lista pe hârtie de la recepție |
+| 3 | rulăm testul de încărcare în staging | p95 sub 500 ms la 300 cereri/s |
+| 4 | o pornim pentru toate cele 12 cluburi | fără suprarezervări în prima săptămână |
+
+## 10. Întrebări deschise
+
+```mermaid
+flowchart LR
+    q3[Înainte ca API-ul<br/>să fie final<br/>FQ3] --> q1[Sprint 2<br/>FQ1]
+    q1 --> q2[Înainte de pilot<br/>FQ2]
+```
+
+| # | Întrebare | Responsabil | Termen | Dacă nu primim răspuns |
+|---|---|---|---|---|
+| FQ1 | Omul de pe lista de așteptare trebuie să accepte locul într-un anumit timp (de exemplu 2 h)? | Product owner | sprint 2 | nu, primește locul direct, poate anula |
+| FQ2 | Oprim mutarea de pe lista de așteptare cu puțin înainte de curs, pentru că omul poate să nu vadă mesajul? | Operațiuni cluburi | înainte de pilot | oprim la termenul de anulare, după asta locul e liber pentru oricine |
+| FQ3 | Cine face Idempotency-Key pentru aplicația web, clientul sau serverul? | Lead frontend | înainte ca API-ul să fie final | clientul, un UUID la fiecare click |
+de nivel înalt pentru tot sistemul.
+Designul unei funcționalități (rezervarea la curs) este în [FEATURE-DESIGN-BOOKING.md](FEATURE-DESIGN-BOOKING.md).
+
+## 1. Problema și scopul
+
+FitSlot este o aplicație web pentru o rețea de săli de fitness cu 12 cluburi. Membrii o
+folosesc ca să vadă orarul și să-și rezerve un loc la cursurile de grup (spinning, yoga,
+CrossFit etc.).
+
+Acum rezervările se fac la telefon și se scriu pe hârtie. Din cauza asta, la cursurile
+populare vin des mai mulți oameni decât locuri, iar uneori locurile rămân goale pentru că
+nimeni nu știe că cineva a anulat.
+
+**Promisiunea produsului:** un membru își poate rezerva un loc în câteva secunde, iar dacă
+aplicația spune că locul e confirmat, locul chiar există când vine la club.
+
+```mermaid
+flowchart LR
+    subgraph acum [Acum]
+        a1[Telefon la recepție] --> a2[Listă pe hârtie]
+        a2 --> a3[Cursuri suprarezervate<br/>sau locuri goale]
+    end
+    subgraph fitslot [Cu FitSlot]
+        b1[Membrul rezervă online] --> b2[Locul e salvat<br/>în baza de date]
+        b2 --> b3[Loc garantat la club]
+    end
+    a3 -. înlocuit de .-> b1
+```
+
+**Actori**
+
+| Actor | Tip | Ce face |
+|---|---|---|
+| Membru | utilizator | se uită la orar, rezervă, anulează, intră pe lista de așteptare |
+| Antrenor | utilizator | vede cine vine la cursul lui și marchează prezența |
+| Managerul clubului | utilizator | face orarul clubului și stabilește numărul de locuri |
+| Identity Provider | sistem extern | autentificarea prin OpenID Connect |
+| Sistemul de facturare (Billing) | sistem extern | sistemul existent al rețelei, știe dacă un abonament e activ |
+| Notification Provider | sistem extern | trimite e-mailuri și notificări push |
+
+**Obiective și ce nu face sistemul**
+
+| Obiective (goals) | Ce nu face (non-goals) |
+|---|---|
+| vizualizarea, filtrarea și căutarea în orarul tuturor cluburilor | vânzarea abonamentelor și plățile (le face sistemul de facturare) |
+| rezervare, anulare și listă de așteptare, cu răspuns imediat | antrenamente personale și rezervarea echipamentelor |
+| niciodată mai mulți oameni confirmați decât locuri | mod offline, recomandări de cursuri, funcții sociale |
+| locul anulat trece la primul de pe lista de așteptare | funcționarea în mai multe regiuni |
+| mesaj la confirmare și la mutarea de pe lista de așteptare | |
+
+**Constrângeri**
+
+| Constrângere | Ce înseamnă pentru design |
+|---|---|
+| 4 programatori, prima versiune în 4 luni | arhitectura trebuie să fie simplă |
+| Billing are doar API de citire, max 10 cereri/s, fără evenimente | trebuie să copiem periodic statusul abonamentelor |
+| datele personale rămân în UE (GDPR) | hosting doar într-o regiune din UE |
+| PostgreSQL și Redis gestionate de cloud | nu administrăm noi serverele de baze de date |
+
+## 2. Cerințe funcționale
+
+```mermaid
+flowchart LR
+    membru([Membru])
+    antrenor([Antrenor])
+    manager([Manager club])
+
+    membru --> o1[Vede și caută în orar]
+    membru --> o2[Rezervă un loc]
+    membru --> o3[Intră pe lista de așteptare]
+    membru --> o4[Anulează rezervarea]
+    membru --> o5[Primește mesaje]
+    antrenor --> o6[Vede participanții]
+    antrenor --> o7[Marchează prezența]
+    manager --> o8[Face orarul clubului]
+    manager --> o9[Anulează un curs]
+```
+
+| # | Zonă | Nivel | Cerință |
+|---|---|---|---|
+| FR1 | Orar | MUST | arată cursurile pentru următoarele 7 zile: ora, antrenorul, tipul, capacitatea, locurile libere |
+| FR2 | Orar | MUST | filtrare după club, tip, zi, oră și antrenor, căutare după numele cursului |
+| FR3 | Orar | MUST | pagină de detalii cu descrierea, sala, locurile libere și lungimea listei de așteptare |
+| FR4 | Orar | SHOULD | numărul de locuri libere nu e mai vechi de 5 secunde |
+| FR5 | Orar | MUST NOT | rezervarea la un curs anulat de club |
+| FR6 | Rezervare | MUST | un membru cu abonament activ rezervă un loc dacă există loc liber |
+| FR7 | Rezervare | MUST | membrul intră pe lista de așteptare dacă cursul e plin și vrea asta |
+| FR8 | Rezervare | MUST | anularea e posibilă până cu 2 ore înainte de curs |
+| FR9 | Rezervare | MUST | primul de pe lista de așteptare primește locul eliberat |
+| FR10 | Rezervare | MUST | aceeași cerere trimisă din nou întoarce același rezultat |
+| FR11 | Rezervare | MUST NOT | mai multe rezervări confirmate decât capacitatea cursului |
+| FR12 | Rezervare | MUST NOT | două rezervări active ale aceluiași membru la același curs |
+| FR13 | Rezervare | MUST NOT | un membru vede sau anulează rezervările altor membri |
+| FR14 | Rezervare | SHOULD | maxim 10 rezervări viitoare pentru un membru |
+| FR15 | Notificări | MUST | mesaj după rezervare, după mutarea de pe listă și când clubul anulează un curs |
+| FR16 | Notificări | SHOULD | memento cu 2 ore înainte de curs |
+| FR17 | Notificări | MUST NOT | anularea rezervării doar pentru că mesajul nu a putut fi trimis |
+| FR18 | Personal | MUST | managerul schimbă doar orarul clubului său |
+| FR19 | Personal | MUST | antrenorul vede lista participanților la cursurile sale |
+| FR20 | Personal | MUST NOT | capacitatea setată mai mică decât numărul de confirmați |
+
+## 3. Calitate și volum de lucru
+
+Cel mai important lucru aici este vârful de la 07:00, când se deschide rezervarea pentru
+ziua de peste 7 zile. Aproape toate părțile grele ale designului vin din el.
+
+```mermaid
+flowchart LR
+    t1[06:00<br/>încărcare mică] --> t2[07:00<br/>se deschide rezervarea<br/>300 rezervări/s timp de 1 min]
+    t2 --> t3[09:00 - 16:00<br/>30 citiri/s, 1 rezervare/s]
+    t3 --> t4[17:00<br/>vârf de citiri<br/>300 citiri/s]
+    t4 --> t5[23:00<br/>încărcare mică]
+```
+
+**Volumul de lucru (presupuneri, de verificat în pilot)**
+
+| Element | Valoare | Comentariu |
+|---|---|---|
+| Membri | 60 000 | din sistemul de facturare (A1) |
+| Cursuri pe zi | aproximativ 400, câte 15-40 locuri | din orarul actual pe hârtie (A2) |
+| Membri activi pe zi | aproximativ 12 000 | presupunem 20% (A3) |
+| Citiri ale orarului | 30 cereri/s în medie, 300 cereri/s la vârf | vârfuri la 07:00 și 17:00 (A4) |
+| Cereri de rezervare | 1 cerere/s în medie, 300 cereri/s timp de ~1 minut | cursurile populare se umplu în mai puțin de un minut (A5) |
+| Rezervări noi pe an | aproximativ 1 milion de rânduri | 2 800 cursuri pe săptămână x ~20 oameni x 52 săptămâni |
+
+**Ținte de calitate**
+
+| Calitate | Măsură | Țintă | Condiție |
+|---|---|---|---|
+| Viteza orarului | p95 pentru `GET /sessions` | 300 ms | până la 300 cereri/s |
+| Viteza rezervării | p95 pentru `POST /bookings` | 500 ms | 300 cereri/s pe 5 cursuri populare |
+| Corectitudine | cursuri cu mai mulți confirmați decât locuri | 0 | mereu, și la reîncercări și căderi |
+| Disponibilitate | cereri reușite pe lună | 99,5% | între 06:00 și 23:00 |
+| Prospețimea locurilor libere | cât de vechi e numărul de pe ecran | max 5 s | funcționare normală |
+| Prospețimea abonamentului | cât de vechi e statusul abonamentului | 15 min, max 24 h dacă facturarea e căzută | |
+| Notificări | timpul de la rezervare la trimiterea mesajului (p95) | 2 min | furnizorul funcționează |
+| Durabilitate | rezervări confirmate pierdute | 0, RPO 5 min, RTO 1 h | căderea bazei de date |
+
+## 4. Arhitectura
+
+### System View
+
+```mermaid
+flowchart LR
+    member([Membru])
+    staff([Antrenor / Manager])
+
+    subgraph boundary [FitSlot]
+        fitslot[Sistemul FitSlot]
+    end
+
+    idp[[Identity Provider]]
+    billing[[Sistem de facturare]]
+    notify[[Notification Provider]]
+
+    member -- "orar, rezervare, anulare" --> fitslot
+    staff -- "orar, prezență" --> fitslot
+    member -. autentificare .-> idp
+    staff -. autentificare .-> idp
+    fitslot -- "verifică token-urile" --> idp
+    fitslot -- "citește statusul abonamentului" --> billing
+    fitslot -- "trimite mesaje" --> notify
+    notify -- "e-mail / push" --> member
+```
+
+### Container View
+
+```mermaid
+flowchart TB
+    client([Aplicația web / mobilă])
+    lb[Load balancer]
+
+    subgraph fitslot [FitSlot]
+        api[Aplicația API<br/>3-6 instanțe]
+        worker[Aplicația Worker<br/>2 instanțe]
+        pgp[(PostgreSQL primar)]
+        pgr[(PostgreSQL replică de citire)]
+        redis[(Redis)]
+    end
+
+    idp[[Identity Provider]]
+    billing[[Sistem de facturare]]
+    notify[[Notification Provider]]
+
+    client --> lb --> api
+    api -- "rezervări, scrieri" --> pgp
+    api -- "orar, istoric" --> pgr
+    pgp -- "replicare" --> pgr
+    api -- "cache, limitare cereri" --> redis
+    api -- "chei publice" --> idp
+    worker -- "outbox, sincronizare" --> pgp
+    worker -- "sincronizare abonamente" --> billing
+    worker -- "mesaje" --> notify
+    worker -- "golește cache-ul" --> redis
+```
+
+**Ce face fiecare parte**
+
+| Container | Ce face | Ce date importante ține |
+|---|---|---|
+| Aplicația API | API-ul HTTP: verifică token-ul și drepturile, întoarce orarul, face rezervările. Rulăm mai multe copii în spatele load balancer-ului. | nimic important în memorie, doar lista cluburilor în cache 60 s |
+| Aplicația Worker | joburi de fundal: trimite mesajele din outbox, copiază abonamentele din facturare la 5 minute, trimite mementouri, șterge date vechi. Doi workeri nu iau același job (`FOR UPDATE SKIP LOCKED`). | progresul sincronizării, statusul mesajelor |
+| PostgreSQL primar | baza de date principală, tot ce e important se decide aici | toate datele importante |
+| Replica de citire | copie pentru orar, căutare și istoric, poate fi în urmă câteva secunde | nimic, e doar o copie |
+| Redis | cache pentru orar (30 s) și locuri libere (5 s), limitarea cererilor | nimic important, dacă îl pierdem doar crește încărcarea bazei |
+| Load balancer | HTTPS, verificarea instanțelor, împărțirea cererilor | nimic |
+
+**Unde se decide starea importantă**
+
+| Întrebare | Unde e răspunsul |
+|---|---|
+| Are membrul un loc? | rând în `booking` cu statusul `CONFIRMED`, în baza primară |
+| Câte locuri sunt ocupate? | `class_session.confirmed_count` în baza primară |
+| Cine urmează pe lista de așteptare? | rândurile din `booking` cu statusul `WAITLISTED`, ordonate după poziție |
+| A fost deja făcută această cerere? | `idempotency_record` (membru + cheie), păstrat 24 h |
+| Este abonamentul activ? | `membership_snapshot`, o copie din facturare cu ora copierii |
+| Mai trebuie trimis un mesaj? | `outbox_message` cu statusul `PENDING` |
+
+Nu decidem niciodată o rezervare din Redis sau din replică, doar din baza primară.
+
+## 5. Fluxul principal și căderi
+
+Scenariul utilizatorului: un membru rezervă un loc la un curs.
+
+```mermaid
+sequenceDiagram
+    actor M as Membru
+    participant F as FitSlot
+    participant IdP as Identity Provider
+    participant N as Notification Provider
+
+    M->>IdP: autentificare
+    IdP-->>M: token
+    M->>F: GET /sessions?club=5&date=2026-12-09
+    F-->>M: orarul cu locuri libere
+    M->>F: POST /bookings cu sessionId și Idempotency-Key
+    Note over F: o singură tranzacție în BD:<br/>abonament, loc liber, verificare duplicat
+    F-->>M: 201 CONFIRMED
+    F->>N: trimite confirmarea, mai târziu, din outbox
+    N-->>M: Ai rezervat: Spinning, marți 18:00
+```
+
+**Punctul de succes:** rezervarea e făcută în momentul în care tranzacția care salvează
+rezervarea `CONFIRMED` și mărește `confirmed_count` face commit în baza primară. Dacă după
+asta se pierde răspunsul sau e-mailul, membrul tot are locul și îl vede în „Rezervările mele”.
+
+**Ce vede membrul când ceva cade**
+
+| Ce cade | Ce vede membrul | Ce face sistemul |
+|---|---|---|
+| PostgreSQL primar | „Rezervarea nu e disponibilă acum, încearcă din nou peste câteva minute”. Orarul se vede în continuare, dar poate fi vechi. | întoarce 503, nimic nu e salvat pe jumătate, cloud-ul trece pe baza de rezervă |
+| Replica de citire | nimic, poate pagini mai lente | citirile merg pe baza primară |
+| Redis | nimic, poate pagini mai lente | cache-ul e sărit |
+| Sistemul de facturare | rezervarea merge dacă copia abonamentului are sub 24 h; membrii noi primesc „nu putem verifica abonamentul acum” | workerul încearcă din nou mai târziu |
+| Notification Provider | rezervarea e confirmată, e-mailul vine mai târziu | mesajele așteaptă în outbox și sunt retrimise timp de 24 h |
+| Identity Provider | cei deja autentificați pot continua până la 60 min, autentificările noi nu merg | cheile publice sunt păstrate în cache 24 h |
+| Răspuns pierdut în rețea | aplicația reîncearcă cu aceeași cheie și arată primul rezultat | nu se face a doua rezervare |
+
+## 6. Soluții și decizie
+
+**Varianta A - monolit modular.** O singură aplicație API cu module în interior (Orar,
+Rezervări, Personal, Abonamente), un worker, un PostgreSQL cu o replică de citire și Redis.
+
+```mermaid
+flowchart LR
+    c1([Client]) --> api1[Aplicația API<br/>module: Orar, Rezervări,<br/>Personal, Abonamente]
+    api1 --> db1[(PostgreSQL<br/>o singură bază)]
+    api1 --> r1[(Redis)]
+    w1[Worker] --> db1
+```
+
+**Varianta B - microservicii.** Servicii separate pentru Orar, Rezervări, Abonamente și
+Notificări, fiecare cu baza lui de date, care comunică printr-un message broker (RabbitMQ
+sau Kafka). Serviciul de rezervări ține propria copie a capacității cursurilor, primită prin
+evenimente.
+
+```mermaid
+flowchart LR
+    c2([Client]) --> gw[API Gateway]
+    gw --> s1[Serviciu Orar] --> d1[(BD Orar)]
+    gw --> s2[Serviciu Rezervări] --> d2[(BD Rezervări)]
+    gw --> s3[Serviciu Abonamente] --> d3[(BD Abonamente)]
+    s1 -- evenimente --> mb{{Message broker}}
+    s2 -- evenimente --> mb
+    mb --> s2
+    mb --> s4[Serviciu Notificări] --> d4[(BD Notificări)]
+```
+
+| Cerință | Varianta A | Varianta B |
+|---|---|---|
+| Fără suprarezervare | o tranzacție, ușor de demonstrat | copia capacității poate fi veche, e nevoie de saga sau verificări în plus |
+| Rezervare p95 500 ms | da | da, dar cu mai multe apeluri prin rețea |
+| Locuri libere max 5 s | o bază de date + cache scurt | depinde de cât de repede vin evenimentele |
+| Disponibilitate 99,5% | puține părți | mult mai multe părți care pot cădea |
+| Scalarea doar a rezervărilor | nu, scalăm tot API-ul | da |
+| 4 oameni, 4 luni | un singur cod, un singur deploy | 4 deploy-uri, contracte versionate, tracing |
+| Cost | mai mic | mai mare (4 baze de date + broker) |
+
+**Decizia: Varianta A.**
+
+Motivul principal este regula „fără suprarezervare”. În varianta A ea e garantată de o
+simplă tranzacție în baza de date. În varianta B ar trebui coordonare între servicii, iar
+echipa noastră e prea mică să o construiască și să o întrețină sigur în 4 luni. În plus,
+încărcarea noastră (300 de scrieri pe secundă timp de un minut) nu e destul de mare ca să
+aibă nevoie de asta.
+
+**Consecința negativă:** toate modulele folosesc aceeași bază primară și sunt publicate
+împreună. O interogare lentă sau o versiune greșită într-un modul poate încetini și
+rezervările, iar baza primară e singurul loc unde putem scrie. Ca să reducem asta, citirile
+de orar merg pe replică și Redis, folosim limite de timp pentru interogări și ținem modulele
+separate în cod, ca rezervările să poată fi scoase într-un serviciu separat dacă încărcarea
+crește mult.
+
+## 7. Riscuri și întrebări deschise
+
+Termenele până la care trebuie să avem răspuns la întrebări:
+
+```mermaid
+flowchart LR
+    s1[Sprint 1<br/>Q3 reguli per club] --> s2[Sprint 2<br/>Q1 acceptare loc]
+    s2 --> s3[Sprint 3<br/>Q2 schimbări din Billing]
+    s3 --> s4[Sprint 4<br/>Q4 push mobil]
+    s4 --> l[Înainte de lansare<br/>Q5 penalizare absențe]
+```
+
+**Riscuri**
+
+| # | Risc | Impact | Responsabil | Următorul pas |
+|---|---|---|---|---|
+| R1 | La 07:00 multe cereri așteaptă blocarea aceluiași rând de curs și rezervarea devine mai lentă de 500 ms | rezervări lente, timeout-uri | Lead backend | test de încărcare cu 300 cereri/s pe un curs înainte de pilot |
+| R2 | Limita de 10 cereri/s a facturării nu ajunge ca să actualizăm 60 000 de membri la fiecare 15 minute | membri expirați pot rezerva | Programator integrare | cerem echipei de facturare un endpoint „modificate de la” |
+| R3 | Cifrele noastre despre utilizatori sunt greșite | servere prea mici | Product owner | măsurăm cifrele reale într-un pilot într-un club, 2 săptămâni |
+| R4 | Oamenii rezervă multe cursuri și nu vin | alții nu mai găsesc loc | Product owner | definim o regulă pentru absențe, deocamdată limita de 10 rezervări |
+| R5 | Replica rămâne în urmă și arată locuri libere deja ocupate | membrul vede loc liber, apoi „plin” | Lead backend | locurile libere vin dintr-un cache umplut din baza primară (5 s) |
+| R6 | Datele personale sunt păstrate prea mult sau ajung la cine nu trebuie | încălcarea GDPR | Tech lead | stabilim păstrarea la 24 de luni și adăugăm un job de ștergere |
+
+**Întrebări deschise**
+
+| # | Întrebare | Responsabil | Termen | Dacă nu primim răspuns |
+|---|---|---|---|---|
+| Q1 | Omul de pe lista de așteptare trebuie să accepte locul sau îl primește automat? | Product owner | sprint 2, înainte de implementarea rezervării | îl primește automat, poate anula |
+| Q2 | Ne poate trimite facturarea modificările (webhook sau listă de modificări)? | Programator integrare | sprint 3, înainte de sincronizarea abonamentelor | sincronizare completă la fiecare 5 minute |
+| Q3 | Regulile de rezervare și anulare sunt diferite pentru fiecare club? | Operațiuni cluburi | sfârșitul sprintului 1 | le salvăm pe club, cu valori implicite |
+| Q4 | Avem nevoie de aplicație mobilă pentru push sau ajunge web push? | Product owner | sprint 4, înainte de notificări | doar e-mail și web push |
+| Q5 | Există o penalizare pentru absență? | Operațiuni cluburi | înainte de lansare | fără penalizare în v1, doar un raport |
+
+
+# FitSlot - Designul funcționalității: rezervarea la curs și lista de așteptare
+
+Tot sistemul este descris în [SYSTEM-DESIGN.md](SYSTEM-DESIGN.md).
+
+## 1. Funcționalitatea
+
+Un membru rezervă un loc la un curs. Dacă cursul e plin, membrul poate intra pe lista de
+așteptare. Membrul poate și anula. Când se anulează un loc confirmat, primul om de pe lista
+de așteptare îl primește automat. După fiecare dintre aceste acțiuni se trimite un mesaj.
+
+Componentele implicate în această funcționalitate:
+
+```mermaid
+flowchart LR
+    app([Aplicația membrului]) --> api[Aplicația API]
+    api -- "tranzacția de rezervare" --> db[(PostgreSQL primar)]
+    api -- "locuri libere" --> redis[(Redis)]
+    worker[Worker] -- "citește outbox" --> db
+    worker -- "trimite mesaje" --> notify[[Notification Provider]]
+    notify -- "e-mail / push" --> app
+```
+
+**De ce are nevoie de un design de nivel mediu**
+
+| Motiv | Explicație |
+|---|---|
+| regulă de corectitudine | niciodată mai mulți confirmați decât locuri, chiar și când sute de oameni apasă „Rezervă” la 07:00 |
+| mai multe componente | API, PostgreSQL, Redis, Worker și Notification Provider extern |
+| căderi | trebuie să rămână corectă la reîncercări, răspunsuri pierdute, căderi și schimbarea bazei de date |
+| pași legați | anularea și mutarea de pe lista de așteptare trebuie făcute împreună, altfel locul ajunge la omul greșit sau se pierde |
+
+**Ce intră și ce nu intră în această funcționalitate**
+
+| În scop | În afara scopului |
+|---|---|
+| `POST /v1/bookings` - rezervare sau intrare pe lista de așteptare | crearea orarului |
+| `DELETE /v1/bookings/{id}` - anulare și mutarea următorului de pe listă | anularea cursului de către club |
+| `GET /v1/me/bookings` - rezervările mele | sincronizarea abonamentelor (doar citim `membership_snapshot`) |
+| mesajele din outbox și trimiterea lor | mementourile și prezența |
+| actualizarea locurilor libere în cache | |
+
+## 2. Cerințe
+
+Stările prin care trece o rezervare:
+
+```mermaid
+flowchart LR
+    start([cerere nouă]) -- "există loc" --> c[CONFIRMED]
+    start -- "plin, vrea listă" --> w[WAITLISTED]
+    w -- "cineva anulează" --> c
+    c -- "membrul anulează" --> x[CANCELLED]
+    w -- "membrul anulează" --> x
+```
+
+| # | Tip | Cerință |
+|---|---|---|
+| FR1 | MUST | confirmă rezervarea dacă cursul e activ, rezervarea e deschisă, există loc liber și abonamentul e activ pentru club |
+| FR2 | MUST | pune membrul pe lista de așteptare dacă cursul e plin și `joinWaitlistIfFull = true`, altfel răspunde `SESSION_FULL` |
+| FR3 | MUST NOT | `confirmed_count > capacity` |
+| FR4 | MUST NOT | două rezervări active ale aceluiași membru la același curs |
+| FR5 | MUST | aceeași cerere cu același Idempotency-Key întoarce primul rezultat, fără rezervare nouă |
+| FR6 | MUST | doar proprietarul poate vedea sau anula o rezervare |
+| FR7 | MUST | la anularea unei rezervări confirmate, primul de pe lista de așteptare primește locul în același pas |
+| FR8 | MUST / MUST NOT | fiecare mesaj e trimis cel puțin o dată; rezervarea nu e stricată dacă trimiterea nu merge |
+| Q1 | calitate | p95 pentru rezervare 500 ms la 300 cereri/s pe 5 cursuri populare |
+| Q2 | calitate | locurile libere din orar au maxim 5 s vechime |
+
+## 3. Datele
+
+Toate tabelele sunt în baza PostgreSQL primară. Arăt doar câmpurile folosite de această funcționalitate.
+
+```mermaid
+flowchart LR
+    member[member]
+    session[class_session]
+    booking[booking]
+    snapshot[membership_snapshot]
+    idem[idempotency_record]
+    outbox[outbox_message]
+
+    session -- "1 la N" --> booking
+    member -- "1 la N" --> booking
+    member -- "1 la 1" --> snapshot
+    member -- "1 la N" --> idem
+    booking -- "1 la N" --> outbox
+```
+
+**class_session** - un curs din orar
+
+| Câmp | Tip | Descriere |
+|---|---|---|
+| id | uuid, PK | id-ul cursului |
+| club_id | uuid | clubul |
+| starts_at | timestamp | ora de început |
+| booking_opens_at | timestamp | de când se poate rezerva |
+| cancel_deadline | timestamp | până când se poate anula |
+| capacity | int | numărul de locuri |
+| confirmed_count | int | câte locuri sunt ocupate |
+| next_waitlist_pos | int | următoarea poziție pe lista de așteptare |
+| status | text | `SCHEDULED` sau `CANCELLED` |
+
+**booking** - o rezervare
+
+| Câmp | Tip | Descriere |
+|---|---|---|
+| id | uuid, PK | id-ul rezervării |
+| session_id | uuid, FK | cursul |
+| member_id | uuid, FK | membrul care a rezervat |
+| status | text | `CONFIRMED`, `WAITLISTED` sau `CANCELLED` |
+| waitlist_position | int | poziția pe lista de așteptare (gol dacă e confirmat) |
+| created_at | timestamp | când a fost făcută |
+| cancelled_at | timestamp | când a fost anulată |
+
+**membership_snapshot** - copia abonamentului din sistemul de facturare
+
+| Câmp | Tip | Descriere |
+|---|---|---|
+| member_id | uuid, PK | membrul |
+| status | text | `ACTIVE`, `EXPIRED` sau `FROZEN` |
+| club_ids | listă de uuid | cluburile la care are acces |
+| synced_at | timestamp | când a fost copiat ultima dată |
+
+**idempotency_record** - cererile deja procesate
+
+| Câmp | Tip | Descriere |
+|---|---|---|
+| member_id | uuid, PK | membrul |
+| idem_key | uuid, PK | cheia trimisă în header-ul `Idempotency-Key` |
+| request_hash | text | hash-ul corpului cererii |
+| response_status | int | statusul HTTP salvat |
+| response_body | jsonb | răspunsul salvat |
+| expires_at | timestamp | când se șterge (după 24 h) |
+
+**outbox_message** - mesajele care trebuie trimise
+
+| Câmp | Tip | Descriere |
+|---|---|---|
+| id | bigint, PK | id-ul mesajului |
+| type | text | `BOOKING_CONFIRMED`, `WAITLISTED` sau `PROMOTED` |
+| payload | jsonb | datele mesajului |
+| status | text | `PENDING`, `SENT` sau `FAILED` |
+| attempts | int | de câte ori am încercat |
+| next_attempt_at | timestamp | când încercăm din nou |
+
+
+**Regulile și cum le respectăm:**
+
+1. **Capacitatea.** `confirmed_count` se mărește doar cu
+   `UPDATE ... WHERE confirmed_count < capacity`. Acest update blochează rândul cursului,
+   deci două cereri nu pot lua ultimul loc în același timp. Ca siguranță în plus există și
+   constrângerea `CHECK (confirmed_count <= capacity)`.
+2. **Contorul = rândurile reale.** `confirmed_count` se schimbă doar în aceeași tranzacție cu
+   rândul rezervării. Un job de noapte verifică dacă contorul e egal cu numărul de rânduri confirmate.
+3. **O singură rezervare activă.** Index unic parțial
+   `UNIQUE (session_id, member_id) WHERE status IN ('CONFIRMED','WAITLISTED')`.
+4. **Proprietarul.** Fiecare interogare are `member_id = <id din token>`. Nu luăm niciodată
+   id-ul membrului din corpul cererii. Dacă cineva cere rezervarea altui membru, răspundem 404
+   (nu 403), ca să nu afle nici măcar că id-ul există.
+5. **Reîncercări sigure.** `idempotency_record` are cheia primară `(member_id, idem_key)` și se
+   salvează în aceeași tranzacție cu rezervarea. Aceeași cheie cu alt corp dă 422.
+   Înregistrările se șterg după 24 h.
+6. **Ordinea listei de așteptare.** Poziția se ia din `next_waitlist_pos` cât timp rândul cursului e blocat.
+7. **Fără mesaje pierdute.** `outbox_message` se salvează în aceeași tranzacție cu rezervarea.
+
+**Ordinea blocărilor:** fiecare tranzacție blochează întâi rândul cursului și abia apoi
+rândurile rezervărilor. Așa rezervarea și anularea la același curs nu pot ajunge la deadlock.
+
+## 4. API
+
+**Endpoint-urile funcționalității**
+
+| Metodă | Cale | Ce face | Cine are voie |
+|---|---|---|---|
+| POST | `/v1/bookings` | rezervă un loc sau pune membrul pe lista de așteptare | membrul autentificat |
+| DELETE | `/v1/bookings/{id}` | anulează rezervarea și mută următorul om de pe lista de așteptare | doar proprietarul rezervării |
+| GET | `/v1/me/bookings` | arată rezervările mele | membrul autentificat |
+
+**Exemplu de cerere**
+
+```
+POST /v1/bookings
+Authorization: Bearer <token>
+Idempotency-Key: <uuid>
+{ "sessionId": "...", "joinWaitlistIfFull": true }
+```
+
+**Cum decide API-ul ce răspuns dă la `POST /v1/bookings`**
+
+```mermaid
+flowchart TD
+    start([POST /v1/bookings]) --> key{Cheia a mai<br/>fost folosită?}
+    key -- "da, același corp" --> old[Răspunsul salvat<br/>prima dată]
+    key -- "da, alt corp" --> e422a[422 IDEMPOTENCY_KEY_REUSED]
+    key -- "nu" --> mem{Abonament activ<br/>pentru club?}
+    mem -- "nu" --> e403a[403 MEMBERSHIP_INACTIVE]
+    mem -- "copie mai veche de 24 h" --> e403b[403 MEMBERSHIP_UNVERIFIED]
+    mem -- "da" --> open{Cursul e activ și<br/>rezervarea deschisă?}
+    open -- "nu" --> e422b[422 BOOKING_CLOSED]
+    open -- "da" --> dup{Are deja o<br/>rezervare activă?}
+    dup -- "da" --> e409a[409 ALREADY_BOOKED]
+    dup -- "nu" --> free{Există loc liber?}
+    free -- "da" --> ok1[201 CONFIRMED]
+    free -- "nu" --> wl{joinWaitlistIfFull?}
+    wl -- "da" --> ok2[201 WAITLISTED]
+    wl -- "nu" --> e409b[409 SESSION_FULL]
+```
+
+Dacă baza de date nu răspunde în oricare dintre pași, API-ul întoarce `503 TRY_AGAIN`
+cu `Retry-After: 5`.
+
+**Răspunsurile pentru `POST /v1/bookings`**
+
+| Caz | Status | Corp |
+|---|---|---|
+| confirmat | 201 | `{ bookingId, status: "CONFIRMED" }` |
+| pe lista de așteptare | 201 | `{ bookingId, status: "WAITLISTED", waitlistPosition }` |
+| plin, fără listă de așteptare | 409 | `SESSION_FULL` |
+| deja rezervat | 409 | `ALREADY_BOOKED` |
+| abonament inactiv | 403 | `MEMBERSHIP_INACTIVE` |
+| copia abonamentului e prea veche | 403 | `MEMBERSHIP_UNVERIFIED` |
+| rezervarea nu e deschisă / cursul e anulat | 422 | `BOOKING_CLOSED` |
+| aceeași cheie, alt corp | 422 | `IDEMPOTENCY_KEY_REUSED` |
+| baza de date nu e disponibilă | 503 | `TRY_AGAIN`, `Retry-After: 5` |
+
+**Răspunsurile pentru `DELETE /v1/bookings/{id}`**
+
+| Caz | Status | Corp |
+|---|---|---|
+| anulată acum | 200 | `{ status: "CANCELLED" }` |
+| era deja anulată | 200 | `{ status: "CANCELLED" }` (același răspuns) |
+| după termenul de anulare | 422 | `CANCEL_DEADLINE_PASSED` |
+| rezervarea altui membru sau id inexistent | 404 | `NOT_FOUND` |
+
+Aplicația face o cheie Idempotency-Key nouă la fiecare apăsare pe „Rezervă” și folosește
+aceeași cheie la toate reîncercările automate ale acelei apăsări.
+
+## 5. Fluxul normal
+
+### Rezervarea
+
+```mermaid
+sequenceDiagram
+    actor M as Aplicația membrului
+    participant API
+    participant R as Redis
+    participant DB as PostgreSQL primar
+    participant W as Worker
+    participant N as Notification Provider
+
+    M->>API: POST /v1/bookings cu cheia K
+    API->>API: verifică token-ul, ia memberId
+    API->>DB: citește membership_snapshot
+    API->>DB: BEGIN
+    API->>DB: INSERT idempotency_record memberId, K ON CONFLICT DO NOTHING
+    alt cheia a mai fost folosită
+        API->>DB: citește răspunsul salvat, ROLLBACK
+        API-->>M: același răspuns ca prima dată
+    else cheie nouă
+        API->>DB: UPDATE class_session SET confirmed_count + 1<br/>WHERE există loc și cursul e deschis
+        alt rândul a fost actualizat
+            API->>DB: INSERT booking CONFIRMED
+        else plin și vrea listă de așteptare
+            API->>DB: ia next_waitlist_pos
+            API->>DB: INSERT booking WAITLISTED
+        end
+        API->>DB: INSERT outbox_message
+        API->>DB: salvează răspunsul în idempotency_record
+        API->>DB: COMMIT - punctul de succes
+        API->>R: actualizează locurile libere, dacă nu merge ignoră
+        API-->>M: 201
+    end
+    W->>DB: ia mesajele PENDING FOR UPDATE SKIP LOCKED
+    W->>N: trimite cu id-ul mesajului
+    W->>DB: marchează SENT
+```
+
+**Pașii tranzacției de rezervare**
+
+| Pas | Ce face | De ce |
+|---|---|---|
+| 1 | verifică token-ul și citește `membership_snapshot` | doar membrii cu abonament activ pot rezerva |
+| 2 | `INSERT idempotency_record ... ON CONFLICT DO NOTHING` | o cerere repetată nu face a doua rezervare |
+| 3 | `UPDATE class_session ... WHERE confirmed_count < capacity` | ia un loc și blochează rândul cursului |
+| 4 | `INSERT booking` (`CONFIRMED` sau `WAITLISTED`) | salvează rezervarea |
+| 5 | `INSERT outbox_message` | mesajul nu se pierde |
+| 6 | salvează răspunsul în `idempotency_record` | pentru reîncercări |
+| 7 | `COMMIT` | punctul de succes |
+| 8 | actualizează Redis | locurile libere din orar, dacă nu merge se ignoră |
+## 4. API
+
+**Endpoint-urile funcționalității**
+
+| Metodă | Cale | Ce face | Cine are voie |
+|---|---|---|---|
+| POST | `/v1/bookings` | rezervă un loc sau pune membrul pe lista de așteptare | membrul autentificat |
+| DELETE | `/v1/bookings/{id}` | anulează rezervarea și mută următorul om de pe lista de așteptare | doar proprietarul rezervării |
+| GET | `/v1/me/bookings` | arată rezervările mele | membrul autentificat |
+
+**Exemplu de cerere**
+
+```
+POST /v1/bookings
+Authorization: Bearer <token>
+Idempotency-Key: <uuid>
+{ "sessionId": "...", "joinWaitlistIfFull": true }
+```
+
+**Cum decide API-ul ce răspuns dă la `POST /v1/bookings`**
+
+```mermaid
+flowchart TD
+    start([POST /v1/bookings]) --> key{Cheia a mai<br/>fost folosită?}
+    key -- "da, același corp" --> old[Răspunsul salvat<br/>prima dată]
+    key -- "da, alt corp" --> e422a[422 IDEMPOTENCY_KEY_REUSED]
+    key -- "nu" --> mem{Abonament activ<br/>pentru club?}
+    mem -- "nu" --> e403a[403 MEMBERSHIP_INACTIVE]
+    mem -- "copie mai veche de 24 h" --> e403b[403 MEMBERSHIP_UNVERIFIED]
+    mem -- "da" --> open{Cursul e activ și<br/>rezervarea deschisă?}
+    open -- "nu" --> e422b[422 BOOKING_CLOSED]
+    open -- "da" --> dup{Are deja o<br/>rezervare activă?}
+    dup -- "da" --> e409a[409 ALREADY_BOOKED]
+    dup -- "nu" --> free{Există loc liber?}
+    free -- "da" --> ok1[201 CONFIRMED]
+    free -- "nu" --> wl{joinWaitlistIfFull?}
+    wl -- "da" --> ok2[201 WAITLISTED]
+    wl -- "nu" --> e409b[409 SESSION_FULL]
+```
+
+Dacă baza de date nu răspunde în oricare dintre pași, API-ul întoarce `503 TRY_AGAIN`
+cu `Retry-After: 5`.
+
+**Răspunsurile pentru `POST /v1/bookings`**
+
+| Caz | Status | Corp |
+|---|---|---|
+| confirmat | 201 | `{ bookingId, status: "CONFIRMED" }` |
+| pe lista de așteptare | 201 | `{ bookingId, status: "WAITLISTED", waitlistPosition }` |
+| plin, fără listă de așteptare | 409 | `SESSION_FULL` |
+| deja rezervat | 409 | `ALREADY_BOOKED` |
+| abonament inactiv | 403 | `MEMBERSHIP_INACTIVE` |
+| copia abonamentului e prea veche | 403 | `MEMBERSHIP_UNVERIFIED` |
+| rezervarea nu e deschisă / cursul e anulat | 422 | `BOOKING_CLOSED` |
+| aceeași cheie, alt corp | 422 | `IDEMPOTENCY_KEY_REUSED` |
+| baza de date nu e disponibilă | 503 | `TRY_AGAIN`, `Retry-After: 5` |
+
+**Răspunsurile pentru `DELETE /v1/bookings/{id}`**
+
+| Caz | Status | Corp |
+|---|---|---|
+| anulată acum | 200 | `{ status: "CANCELLED" }` |
+| era deja anulată | 200 | `{ status: "CANCELLED" }` (același răspuns) |
+| după termenul de anulare | 422 | `CANCEL_DEADLINE_PASSED` |
+| rezervarea altui membru sau id inexistent | 404 | `NOT_FOUND` |
+
+Aplicația face o cheie Idempotency-Key nouă la fiecare apăsare pe „Rezervă” și folosește
+aceeași cheie la toate reîncercările automate ale acelei apăsări.
+Câteva detalii:
+- Dacă update-ul schimbă 0 rânduri, API-ul citește cursul ca să afle de ce: anulat sau încă
+  nedeschis dă `BOOKING_CLOSED`, plin duce pe lista de așteptare sau dă `SESSION_FULL`.
+- Dacă indexul unic dă eroare (membrul are deja o rezervare), toată tranzacția se anulează,
+  împreună cu contorul, și întoarcem `ALREADY_BOOKED`.
+- Rândul cursului e blocat doar de la update până la commit. Punem instrucțiunile într-o
+  singură funcție din baza de date, deci asta durează cam 3-5 ms. Asta înseamnă cam 200-300
+  de rezervări pe secundă pentru un curs, iar noi așteptăm cam 60 pe secundă la un curs popular.
+
+### Anulare și mutare de pe lista de așteptare
+
+```mermaid
+sequenceDiagram
+    actor M as Aplicația membrului
+    participant API
+    participant DB as PostgreSQL primar
+
+    M->>API: DELETE /v1/bookings/B
+    API->>DB: caută rezervarea B unde member_id = cel care cere
+    Note over API: nu există = 404
+    API->>DB: BEGIN
+    API->>DB: blochează rândul cursului FOR UPDATE
+    API->>DB: blochează rezervarea B, verifică statusul și termenul
+    API->>DB: B devine CANCELLED
+    alt B era CONFIRMED
+        API->>DB: ia primul WAITLISTED după poziție FOR UPDATE
+        alt cineva așteaptă
+            API->>DB: acea rezervare devine CONFIRMED, contorul rămâne la fel
+            API->>DB: INSERT outbox_message pentru mutarea de pe listă
+        else nu așteaptă nimeni
+            API->>DB: confirmed_count - 1
+        end
+    end
+    API->>DB: COMMIT
+    API-->>M: 200 CANCELLED
+```
+
+**Ce se întâmplă cu locul la anulare**
+
+| Rezervarea anulată era | Cineva pe lista de așteptare? | Rezultat |
+|---|---|---|
+| CONFIRMED | da | primul de pe listă devine CONFIRMED, `confirmed_count` rămâne la fel, se trimite mesaj |
+| CONFIRMED | nu | `confirmed_count` scade cu 1, locul e liber pentru oricine |
+| WAITLISTED | nu contează | doar rezervarea devine CANCELLED, contorul nu se schimbă |
+| CANCELLED | nu contează | nimic, întoarcem același 200 |
+
+Locul trece de la un om la următorul în aceeași tranzacție, deci nimeni altcineva nu-l
+poate lua între timp.
+
+## 6. Căderi și recuperare
+
+Cel mai important caz este răspunsul pierdut. Așa se recuperează:
+
+```mermaid
+flowchart TD
+    a[Membrul apasă Rezervă<br/>cheia K] --> b[API face COMMIT]
+    b --> c{Răspunsul ajunge<br/>la telefon?}
+    c -- "da" --> d[Membrul vede CONFIRMED]
+    c -- "nu, rețeaua a căzut" --> e[Aplicația reîncearcă<br/>cu aceeași cheie K]
+    e --> f[API găsește cheia K<br/>în idempotency_record]
+    f --> g[Întoarce răspunsul salvat]
+    g --> d
+```
+
+**Toate căderile analizate**
+
+| # | Ce se întâmplă | Cum se recuperează | Ce vede membrul |
+|---|---|---|---|
+| F1 | rezervarea a fost salvată, dar răspunsul s-a pierdut | aplicația reîncearcă cu aceeași cheie, API-ul găsește cheia și întoarce răspunsul salvat; nu se face a doua rezervare | „Rezervat”, poate după 1-2 s de încărcare |
+| F2 | doi oameni vor ultimul loc în același timp | al doilea așteaptă blocarea primului, apoi vede că nu mai e loc și actualizează 0 rânduri | primul: confirmat; al doilea: lista de așteptare sau `SESSION_FULL` |
+| F3 | dublu click, aceeași cheie de două ori în paralel | al doilea insert al cheii așteaptă prima tranzacție, apoi întoarce răspunsul salvat | o singură rezervare, același răspuns de două ori |
+| F4 | o instanță API cade în mijlocul tranzacției | PostgreSQL anulează tot când se închide conexiunea; reîncercarea merge pe altă instanță | o mică întârziere, apoi rezultat normal |
+| F5 | baza primară cade în timpul commit-ului | API-ul întoarce 503; copia de rezervă e sincronă, deci tranzacția e acolo complet sau deloc; reîncercarea cu aceeași cheie lămurește situația | „încearcă din nou” 1-2 minute, apoi rezultat corect |
+| F6 | Notification Provider-ul e căzut | mesajele rămân `PENDING` și sunt retrimise 24 h (30 s, apoi tot mai rar, max 1 h); id-ul din outbox e cheie de deduplicare | e-mailul vine mai târziu, rezervarea e în aplicație |
+| F7 | un worker cade în timp ce trimite | blocările se eliberează, alt worker ia mesajul (`SKIP LOCKED`) | nimic |
+| F8 | cache-ul arată un loc liber deja ocupat | rezervarea se decide în baza primară; Redis e actualizat după commit și expiră în 5 s | „Cursul tocmai s-a umplut, vrei pe lista de așteptare?” |
+| F9 | Redis e căzut | rezervarea nu are nevoie de Redis; orarul ia locurile libere din replică | nimic |
+| F10 | managerul anulează cursul în timp ce oamenii rezervă | aceeași blocare de rând; după `CANCELLED` update-ul schimbă 0 rânduri | `BOOKING_CLOSED`, apoi mesaj de anulare |
+| F11 | facturarea e căzută de peste 24 h | rezervarea întoarce `MEMBERSHIP_UNVERIFIED`; alertă după 2 h fără sincronizare | „Nu putem verifica abonamentul acum” |
+
+**Cum observăm problemele**
+
+| Ce măsurăm | Când primim alertă |
+|---|---|
+| timpul rezervării (p95) | peste 500 ms timp de 5 minute |
+| timpul de așteptare la blocarea rândului cursului | peste 200 ms |
+| vârsta celui mai vechi mesaj `PENDING` | peste 10 minute |
+| interogarea de noapte de mai jos | dacă întoarce cel puțin un rând |
+
+```sql
+SELECT s.id
+FROM class_session s
+LEFT JOIN booking b ON b.session_id = s.id AND b.status = 'CONFIRMED'
+GROUP BY s.id, s.capacity, s.confirmed_count
+HAVING count(b.id) <> s.confirmed_count OR count(b.id) > s.capacity;
+```
+
+## 7. Două soluții și decizia
+
+**Varianta A - update condiționat în PostgreSQL** (ce e descris mai sus). Verificarea
+capacității, contorul, rezervarea, cheia de idempotență și mesajul din outbox sunt toate
+într-o singură tranzacție pe baza primară. Blocarea rândului cursului controlează concurența.
+
+```mermaid
+flowchart LR
+    a1[Cerere de rezervare] --> a2[API]
+    a2 --> a3[(PostgreSQL<br/>o tranzacție:<br/>loc + rezervare + cheie + mesaj)]
+    a3 --> a4[Răspuns]
+```
+
+**Varianta B - rezervarea locului întâi în Redis.** Fiecare curs are o cheie `seats:<id>` cu
+numărul de locuri libere. Un script Lua verifică dacă e mai mare decât 0, îl scade și salvează
+`held:<curs>:<membru>` pentru 60 s. După asta API-ul salvează rezervarea în PostgreSQL. Dacă
+salvarea nu merge, alt script dă locul înapoi. Un job corectează numerele din Redis după
+PostgreSQL în fiecare minut.
+
+```mermaid
+flowchart LR
+    b1[Cerere de rezervare] --> b2[API]
+    b2 -- "1. ia locul cu Lua" --> b3[(Redis<br/>seats:id)]
+    b2 -- "2. salvează rezervarea" --> b4[(PostgreSQL)]
+    b2 -. "3. dacă 2 nu merge,<br/>dă locul înapoi" .-> b3
+    b5[Job de corectare<br/>la fiecare minut] --> b4
+    b5 --> b3
+```
+
+| | Varianta A | Varianta B |
+|---|---|---|
+| Fără suprarezervare | garantat de tranzacție și de CHECK | doar dacă Redis și PostgreSQL sunt de acord; replicarea Redis e asincronă, deci după o cădere a Redis numărul poate fi vechi și putem suprarezerva |
+| Sursa adevărului | una | două, trebuie sincronizate |
+| Cădere la mijloc | nu poate rămâne o rezervare pe jumătate | loc luat în Redis dar nesalvat, pierdut până la expirare sau până la jobul de corectare |
+| Anulare + listă de așteptare | o tranzacție | mai mulți pași cu compensare |
+| Viteză | blocare de 3-5 ms pe rezervare, ajunge pentru ~60 cereri/s pe un curs | mai rapid, Redis poate face mii pe secundă |
+| Încărcarea bazei la 07:00 | toate cererile merg la baza primară, și pentru cursurile pline | cursurile pline sunt respinse în Redis |
+| Complexitate | SQL și o funcție | scripturi Lua, compensare, job de corectare, mai multe teste |
+
+**Decizia: Varianta A.**
+
+Motivul principal: „niciodată suprarezervare” este promisiunea produsului, iar varianta A o
+garantează cu o tranzacție și o constrângere, fără să ținem două baze sincronizate. Încărcarea
+pe care o așteptăm (cam 60 de cereri pe secundă la un curs) e mult sub ce poate duce o
+singură blocare de rând.
+
+**Consecința negativă:** fiecare cerere de rezervare, chiar și pentru un curs deja plin, merge
+la baza primară și așteaptă blocarea rândului. Deci baza primară e limita. Dacă într-o zi un
+curs primește peste ~200 de cereri pe secundă, rezervarea va deveni mai lentă. Mai târziu am
+putea folosi numărul din Redis doar ca să respingem din start cererile pentru cursuri pline,
+când membrul nu vrea pe lista de așteptare, iar fiecare confirmare să se facă tot în PostgreSQL.
+
+## 8. Cum testăm
+
+```mermaid
+flowchart LR
+    t1[Teste de corectitudine] --> t2[Teste de concurență]
+    t2 --> t3[Teste cu căderi provocate]
+    t3 --> t4[Test de încărcare]
+    t4 --> t5[Pilot într-un club]
+```
+
+| Test | Ce facem | Rezultat așteptat |
+|---|---|---|
+| Concurență | 500 de rezervări în paralel la un curs cu 20 de locuri, toate cu listă de așteptare | exact 20 `CONFIRMED`, 480 `WAITLISTED` cu pozițiile 1-480, interogarea de noapte nu întoarce nimic |
+| Dublu click | aceeași cheie trimisă de 10 ori în paralel | o rezervare, 10 răspunsuri identice |
+| Cheie refolosită | aceeași cheie cu alt curs | 422 `IDEMPOTENCY_KEY_REUSED` |
+| Cădere API | oprim procesul API în timpul tranzacției | nicio rezervare, contorul e la fel, reîncercarea merge |
+| Anulare în timpul rezervărilor | anulăm o rezervare confirmată în timp ce vin 50 de rezervări noi | primul de pe lista de așteptare primește locul, nimeni nou nu-l primește |
+| Acces | membrul A anulează rezervarea membrului B | 404, nu se schimbă nimic |
+| Notificări căzute | Notification Provider întoarce 503 timp de 10 minute | rezervările merg, fiecare mesaj e trimis o dată după revenire |
+| Încărcare | 300 cereri/s pe 5 cursuri timp de 60 s | p95 sub 500 ms |
+
+## 9. Lansarea
+
+```mermaid
+flowchart LR
+    p1[1. Schimbări în<br/>baza de date] --> p2[2. Pilot într-un club<br/>2 săptămâni]
+    p2 --> p3[3. Test de încărcare<br/>în staging]
+    p3 --> p4[4. Toate cele<br/>12 cluburi]
+```
+
+| Pas | Ce facem | Cum știm că putem merge mai departe |
+|---|---|---|
+| 1 | adăugăm tabelele, indexul unic și constrângerea CHECK | migrarea merge fără erori, aplicația veche funcționează |
+| 2 | pornim funcționalitatea doar pentru un club, 2 săptămâni | rezervările din aplicație se potrivesc cu lista pe hârtie de la recepție |
+| 3 | rulăm testul de încărcare în staging | p95 sub 500 ms la 300 cereri/s |
+| 4 | o pornim pentru toate cele 12 cluburi | fără suprarezervări în prima săptămână |
+
+## 10. Întrebări deschise
+
+```mermaid
+flowchart LR
+    q3[Înainte ca API-ul<br/>să fie final<br/>FQ3] --> q1[Sprint 2<br/>FQ1]
+    q1 --> q2[Înainte de pilot<br/>FQ2]
+```
+
+| # | Întrebare | Responsabil | Termen | Dacă nu primim răspuns |
+|---|---|---|---|---|
+| FQ1 | Omul de pe lista de așteptare trebuie să accepte locul într-un anumit timp (de exemplu 2 h)? | Product owner | sprint 2 | nu, primește locul direct, poate anula |
+| FQ2 | Oprim mutarea de pe lista de așteptare cu puțin înainte de curs, pentru că omul poate să nu vadă mesajul? | Operațiuni cluburi | înainte de pilot | oprim la termenul de anulare, după asta locul e liber pentru oricine |
+| FQ3 | Cine face Idempotency-Key pentru aplicația web, clientul sau serverul? | Lead frontend | înainte ca API-ul să fie final | clientul, un UUID la fiecare click |
